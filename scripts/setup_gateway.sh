@@ -128,7 +128,6 @@ echo "  外网口 (WAN_IF) : ${WAN_IF}"
 echo "  内网口 (LAN_IF) : ${LAN_IF}"
 echo "  网关地址        : ${GATEWAY_CIDR}"
 echo "  DHCP 地址池     : ${DHCP_RANGE_START} ~ ${DHCP_RANGE_END}"
-echo "  路由器管理预留  : 192.168.100.2 (建议手动配置)"
 echo "================================================"
 
 echo ">>> [1/5] 解除 NetworkManager 对内网网卡的接管 (如已启用)..."

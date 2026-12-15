@@ -465,8 +465,6 @@ class WeakNetController:
                     mac = parts[idx + 1].lower()
             lease = leases.get(ip, {})
             hostname = lease.get("hostname", "")
-            if not hostname and ip.endswith(".2"):
-                hostname = "物理路由器 AP 管理口"
             devices_by_ip[ip] = {
                 "ip": ip,
                 "mac": mac or lease.get("mac", ""),
@@ -1674,6 +1672,10 @@ def make_handler(controller: WeakNetController, token: str):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 self._send_html(HTML_PAGE)
+                return
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
                 return
             if path == "/api/status":
                 if not self._check_auth():

@@ -28,7 +28,7 @@
 
 ## 快速开始
 
-1. 首次使用按照 [weaknet_setup_guide-v5.md](./weaknet_setup_guide-v5.md) 完成路由器纯 AP 配置（固定管理 IP `192.168.100.2`、关闭 DHCP）、宿主机有线网卡隔离与 VMware 双网卡绑定。
+1. 首次使用按照 [weaknet_setup_guide-v5.md](./weaknet_setup_guide-v5.md) 完成路由器纯 AP 配置（保持 LAN 口默认、仅修改 Wi-Fi 名称并关闭 DHCP）、宿主机有线网卡隔离与 VMware 双网卡绑定。
 2. **开始弱网测试**（Ubuntu 虚拟机内一条命令启动网关 + Web 控制台）：
    ```bash
    cd weak-network/scripts
