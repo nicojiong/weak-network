@@ -3,7 +3,8 @@
 > **v5 版本更新说明（对比 v4）**：
 > 1. **新增零依赖单文件轻量 Web 控制台**（[scripts/weaknet_web.py](./scripts/weaknet_web.py)）：纯 Python 3 标准库实现，**无需 `pip install`、断网也能一键启停**；手机连上 `WeakNet_Test` 后打开 **`http://192.168.100.1:8080`** 即可在移动端自适应页面点选 7 大弱网场景、自定义参数（实时预览 `KB/s` 换算、单向延迟与等效往返丢包率）、查看接入设备与底层 `tc` 规则。
 > 2. **新增网关管理通道 HTB 直通豁免（防失联）**：[scripts/weaknet_menu.sh](./scripts/weaknet_menu.sh) 在下行内网口 `LAN_IF` 上自动为网关本机 IP（`192.168.100.1`）开辟 `1:20` 高优先级直通类。即使切换到 **`[7] 有信号无网假死（100% 丢包）`** 或 `2G` 极差网络，手机访问 Web 控制台与 DHCP 续租依然毫秒级畅通，随时可一键恢复正常网络。
-> 3. **终端菜单与 Web 控制台双向状态同步**：双方共享 `/run/weaknet_state.json`，无论在 Ubuntu 终端敲命令还是在手机浏览器点击切换，页面状态与底层 `tc` 规则均实时保持一致；支持可选 `--token` 访问口令保护与 `--mock` 本地预览模式。
+> 3. **按需启停、不测不留后台**：[scripts/setup_gateway.sh](./scripts/setup_gateway.sh) 默认**禁用 `isc-dhcp-server` 开机自启**（仅本次按需启动）并支持 `--web` 一条命令同时拉起网关与 Web 控制台；新增一键关闭脚本 [scripts/stop_gateway.sh](./scripts/stop_gateway.sh)，测试完毕执行一条命令即可干净关闭 Web 控制台、清空 `tc` 规则、停止 DHCP、撤回 NAT/转发规则并清理临时 IP。
+> 4. **终端菜单与 Web 控制台双向状态同步**：双方共享 `/run/weaknet_state.json`，且 Web 控制台支持直接解析底层 `tc` 真实输出兜底。
 
 ---
 
@@ -14,11 +15,12 @@ weak network/
 ├── README.md                   # 项目概览与快速开始
 ├── .gitattributes              # 锁定脚本/文档为 LF 换行
 ├── .gitignore                  # 忽略 Python 缓存等临时文件
-├── weaknet_setup_guide-v5.md   # 本手册（最新 v5 版，含轻量 Web 控制台）
+├── weaknet_setup_guide-v5.md   # 本手册（最新 v5 版，含轻量 Web 控制台与一键启停）
 ├── weaknet_setup_guide-v4.md   # 历史版本存档（独立脚本 + 指标详解）
 ├── weaknet_setup_guide-v3.md   # 历史版本存档
 └── scripts/
-    ├── setup_gateway.sh        # Ubuntu 弱网网关一键部署脚本（自动识别网卡 + 防 NM 干扰 + DHCP/NAT）
+    ├── setup_gateway.sh        # 一键启动弱网网关（支持 --web 直接拉起控制台；DHCP 默认不开机自启）
+    ├── stop_gateway.sh         # 一键干净关闭弱网网关与 Web 控制台（不测时收尾专用）
     ├── weaknet_menu.sh         # 弱网场景控制台 & CLI 底层驱动（HTB + Netem + 管理通道豁免）
     └── weaknet_web.py          # 零依赖单文件轻量 Web 控制台（Python 3 标准库，手机自适应）
 ```
@@ -107,30 +109,34 @@ weak network/
    ```bash
    git clone https://github.com/nicojiong/weak-network.git
    cd weak-network/scripts
-   chmod +x setup_gateway.sh weaknet_menu.sh weaknet_web.py
+   chmod +x setup_gateway.sh stop_gateway.sh weaknet_menu.sh weaknet_web.py
    ```
    > *若曾经过 Windows 记事本等工具重新保存，可执行 `sed -i 's/\r$//' *.sh *.py` 去除潜在的 `\r` 换行符。*
 
-2. 一键执行网关部署脚本（自动探测双网卡并自动提权）：
-   ```bash
-   ./setup_gateway.sh
-   ```
-   * 若存在多张额外网卡导致自动识别歧义，可手动指定网卡名：
+2. **日常“测时开启、不测关闭”极简用法**：
+   * **开始测试（一条命令启动网关 + Web 控制台）**：
      ```bash
-     ./setup_gateway.sh -w ens33 -l ens37
+     ./setup_gateway.sh --web
      ```
+     * 如果只需要启动网关（不用 Web 控制台），直接运行 `./setup_gateway.sh`；若有多张额外网卡可手动指定 `./setup_gateway.sh -w ens33 -l ens37 --web`。
+   * **结束测试（一条命令干净关闭）**：
+     按 `Ctrl + C` 停止 Web 控制台后，执行：
+     ```bash
+     ./stop_gateway.sh
+     ```
+     它会自动清空 `tc` 规则、停掉 DHCP 并禁用开机自启、撤回 `iptables` NAT/转发规则、关闭内核 `ip_forward` 并清空内网口临时 IP。
 
-3. **脚本自动完成的工作**：
+3. **部署脚本自动完成的工作**：
    * 自动识别外网 NAT 网卡（`WAN_IF`）和内网桥接网卡（`LAN_IF`）；
    * 自动将 `LAN_IF` 设为 `NetworkManager unmanaged`（若启用了 NM），防止桌面版 Ubuntu 定时重置静态 IP；
    * 配置内网网关 IP 为 `192.168.100.1/24`；
    * 开启内核 `ip_forward=1`，以**幂等方式**在 `FORWARD` 链首放行转发（兼容已开启的 `UFW` 防火墙，且不会清空 Docker 等其他服务规则）；
-   * 自动安装并校验配置 `isc-dhcp-server`，分配 `192.168.100.10 ~ 192.168.100.100` 地址池；
-   * 将当前网卡映射写入 `/run/weaknet_env`，供 `weaknet_menu.sh` 与 `weaknet_web.py` 自动读取。
+   * 自动安装并校验配置 `isc-dhcp-server`（分配 `192.168.100.10 ~ 192.168.100.100`），并**自动禁用其开机自启**，确保仅在本次运行期间生效；
+   * 将当前网卡映射写入 `/run/weaknet_env`，供 `weaknet_menu.sh`、`weaknet_web.py` 与 `stop_gateway.sh` 自动读取。
 
-> **重启后生效说明**：
-> 网卡临时 IP、`iptables` 转发规则、`/run/weaknet_env` 以及 `tc` 弱网规则均为**运行态生效**，Ubuntu 重启后会自动清空。
-> 每次开机准备测试时，执行一次 `./setup_gateway.sh`（1 秒拉起全部服务），再启动 Web 控制台或终端脚本即可。
+> **按需启停说明**：
+> 网卡临时 IP、`iptables` 转发规则、`tc` 弱网规则、Web 控制台以及 `isc-dhcp-server` 均为**按需本次有效**（DHCP 已禁用开机自启）。
+> 即使直接关机 Ubuntu，下次开机也不会在后台偷偷跑任何弱网或 DHCP 服务；若不关机只想结束测试，执行一次 `./stop_gateway.sh` 即可立即彻底关闭。
 
 ---
 
@@ -311,10 +317,9 @@ cd ~/weak-network/scripts
 * **方式 B（彻底恢复出厂）**：
   用卡针长按路由器背面 **`RESET` 小孔 5–8 秒**，指示灯快闪后松开，等待 1 分钟自动恢复为出厂初始状态。
 
-### 4. （可选）停止 Web 控制台并停用 Ubuntu 虚拟机中的 DHCP 服务
-若不再使用网关功能，可在 Ubuntu 终端执行以下命令清空规则并停止服务：
+### 4. 一键关闭 Ubuntu 虚拟机中的弱网网关服务
+测试结束后，只需执行一条命令即可清空所有弱网规则、停止 Web 控制台与 DHCP 服务（并保持禁用开机自启）、撤回转发规则与临时 IP：
 ```bash
-./weaknet_menu.sh --reset
-sudo pkill -f weaknet_web.py 2>/dev/null || true
-sudo systemctl stop isc-dhcp-server && sudo systemctl disable isc-dhcp-server
+cd ~/weak-network/scripts
+./stop_gateway.sh
 ```
