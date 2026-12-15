@@ -160,6 +160,107 @@ class WeakNetController:
         self.mock = mock
         self._lock = threading.Lock()
         self._mock_state: Dict[str, Any] = self._default_normal_state("ens33", "ens37", "192.168.100.1")
+        self._last_state: Optional[Dict[str, Any]] = None
+
+    def _persist_state(self, state: Dict[str, Any]) -> None:
+        """同步保存状态到内存与 /run/weaknet_state.json，避免旧版脚本或权限问题导致状态丢失。"""
+        self._last_state = dict(state)
+        if self.mock:
+            return
+        try:
+            STATE_JSON_FILE.write_text(
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(STATE_JSON_FILE, 0o644)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_time_ms(val_str: str, unit: str) -> float:
+        v = float(val_str)
+        u = unit.lower()
+        if u == "s":
+            return v * 1000.0
+        if u == "us":
+            return v / 1000.0
+        return v
+
+    @staticmethod
+    def _normalize_tc_rate(rate_str: str) -> str:
+        """将 tc 输出的速率规范为小写，并将 1Gbit / 1000Mbit（HTB 无限制占位）映射为 none。"""
+        m = re.match(r"^([0-9]+(?:\.[0-9]+)?)(bit|kbit|mbit|gbit)$", rate_str.strip(), re.I)
+        if not m:
+            return rate_str.strip().lower()
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if (unit == "gbit" and val >= 1.0) or (unit == "mbit" and val >= 1000.0):
+            return "none"
+        num_txt = str(int(val)) if abs(val - int(val)) < 1e-9 else f"{val:g}"
+        return f"{num_txt}{unit}"
+
+    @classmethod
+    def _parse_tc_single(cls, text: str) -> Dict[str, Any]:
+        """从单张网卡的 tc qdisc/class 输出中提取真实带宽、延迟、抖动、丢包、乱序与重复包。"""
+        result: Dict[str, Any] = {
+            "rate": "none",
+            "delay_ms": 0.0,
+            "jitter_ms": 0.0,
+            "loss_pct": 0.0,
+            "reorder_pct": 0.0,
+            "duplicate_pct": 0.0,
+        }
+        if not text:
+            return result
+
+        # 优先读取业务队列 class htb 1:10 的限速，其次兼容 tbf 限速
+        m_htb = re.search(r"class\s+htb\s+1:10\b[^\n]*?\brate\s+([0-9.]+[A-Za-z]+)", text)
+        if m_htb:
+            result["rate"] = cls._normalize_tc_rate(m_htb.group(1))
+        else:
+            m_tbf = re.search(r"qdisc\s+tbf\b[^\n]*?\brate\s+([0-9.]+[A-Za-z]+)", text)
+            if m_tbf:
+                result["rate"] = cls._normalize_tc_rate(m_tbf.group(1))
+
+        # 解析 netem 延迟与抖动（如 delay 150.0ms  25.0ms 或 delay 1.0s）
+        m_delay = re.search(
+            r"\bdelay\s+([0-9.]+)(s|ms|us)(?:\s+([0-9.]+)(s|ms|us))?",
+            text,
+            re.I,
+        )
+        if m_delay:
+            result["delay_ms"] = cls._parse_time_ms(m_delay.group(1), m_delay.group(2))
+            if m_delay.group(3) and m_delay.group(4):
+                result["jitter_ms"] = cls._parse_time_ms(m_delay.group(3), m_delay.group(4))
+
+        m_loss = re.search(r"\bloss\s+(?:random\s+)?([0-9.]+)%", text, re.I)
+        if m_loss:
+            result["loss_pct"] = float(m_loss.group(1))
+
+        m_reorder = re.search(r"\breorder\s+([0-9.]+)%", text, re.I)
+        if m_reorder:
+            result["reorder_pct"] = float(m_reorder.group(1))
+
+        m_dup = re.search(r"\bduplicate\s+([0-9.]+)%", text, re.I)
+        if m_dup:
+            result["duplicate_pct"] = float(m_dup.group(1))
+
+        return result
+
+    @classmethod
+    def _parse_tc_metrics(cls, tc_raw: Dict[str, str]) -> Dict[str, Any]:
+        lan = cls._parse_tc_single(tc_raw.get("lan", ""))
+        wan = cls._parse_tc_single(tc_raw.get("wan", ""))
+        return {
+            "down_rate": lan["rate"],
+            "up_rate": wan["rate"],
+            "rtt_delay_ms": round(lan["delay_ms"] + wan["delay_ms"], 2),
+            "rtt_jitter_ms": round(lan["jitter_ms"] + wan["jitter_ms"], 2),
+            "down_loss_pct": round(lan["loss_pct"], 2),
+            "up_loss_pct": round(wan["loss_pct"], 2),
+            "reorder_pct": round(max(lan["reorder_pct"], wan["reorder_pct"]), 2),
+            "duplicate_pct": round(max(lan["duplicate_pct"], wan["duplicate_pct"]), 2),
+        }
 
     @staticmethod
     def _now_str() -> str:
@@ -401,10 +502,15 @@ class WeakNetController:
         lan_if = ifaces.get("lan_if", "")
         gateway_ip = ifaces.get("gateway_ip", "192.168.100.1")
 
-        # 检查底层是否实际存在 netem / htb 规则
+        # 检查底层是否实际存在 netem / htb / tbf 规则
         tc_combined = f"{tc_raw.get('lan', '')}\n{tc_raw.get('wan', '')}"
-        tc_has_weaknet = ("qdisc netem" in tc_combined) or ("qdisc htb" in tc_combined)
+        tc_has_weaknet = (
+            ("qdisc netem" in tc_combined)
+            or ("qdisc htb" in tc_combined)
+            or ("qdisc tbf" in tc_combined)
+        )
 
+        # 1. 优先读取共享状态文件 /run/weaknet_state.json
         if STATE_JSON_FILE.is_file():
             try:
                 data = json.loads(STATE_JSON_FILE.read_text(encoding="utf-8"))
@@ -418,18 +524,30 @@ class WeakNetController:
             except (OSError, ValueError):
                 pass
 
+        # 2. 其次回退到本进程最近一次写入的内存状态
+        if self._last_state is not None:
+            if not tc_has_weaknet and self._last_state.get("mode") != "normal":
+                return self._default_normal_state(wan_if, lan_if, gateway_ip)
+            data = dict(self._last_state)
+            data.setdefault("wan_if", wan_if)
+            data.setdefault("lan_if", lan_if)
+            data.setdefault("gateway_ip", gateway_ip)
+            return data
+
+        # 3. 若存在外部/旧脚本设置的 tc 规则，直接从 tc 原始输出中解析真实指标展示
         if tc_has_weaknet:
+            parsed = self._parse_tc_metrics(tc_raw)
             return {
                 "mode": "external",
                 "label": "外部 tc 规则生效中",
-                "down_rate": "unknown",
-                "up_rate": "unknown",
-                "rtt_delay_ms": 0,
-                "rtt_jitter_ms": 0,
-                "down_loss_pct": 0,
-                "up_loss_pct": 0,
-                "reorder_pct": 0,
-                "duplicate_pct": 0,
+                "down_rate": parsed["down_rate"],
+                "up_rate": parsed["up_rate"],
+                "rtt_delay_ms": parsed["rtt_delay_ms"],
+                "rtt_jitter_ms": parsed["rtt_jitter_ms"],
+                "down_loss_pct": parsed["down_loss_pct"],
+                "up_loss_pct": parsed["up_loss_pct"],
+                "reorder_pct": parsed["reorder_pct"],
+                "duplicate_pct": parsed["duplicate_pct"],
                 "wan_if": wan_if,
                 "lan_if": lan_if,
                 "gateway_ip": gateway_ip,
@@ -475,27 +593,32 @@ class WeakNetController:
     def apply_preset(self, preset_id: int) -> Tuple[bool, str]:
         if preset_id not in PRESET_BY_ID:
             return False, f"无效预设编号: {preset_id}（有效范围 1-7）"
+        p = PRESET_BY_ID[preset_id]
         with self._lock:
+            ifaces = self.read_interfaces()
+            new_state = {
+                "mode": p["mode"],
+                "label": p["name"],
+                "down_rate": p["down_rate"],
+                "up_rate": p["up_rate"],
+                "rtt_delay_ms": p["rtt_delay_ms"],
+                "rtt_jitter_ms": p["rtt_jitter_ms"],
+                "down_loss_pct": p["down_loss_pct"],
+                "up_loss_pct": p["up_loss_pct"],
+                "reorder_pct": p["reorder_pct"],
+                "duplicate_pct": p["duplicate_pct"],
+                "wan_if": ifaces.get("wan_if", ""),
+                "lan_if": ifaces.get("lan_if", ""),
+                "gateway_ip": ifaces.get("gateway_ip", "192.168.100.1"),
+                "updated_at": self._now_str(),
+            }
             if self.mock:
-                p = PRESET_BY_ID[preset_id]
-                self._mock_state = {
-                    "mode": p["mode"],
-                    "label": p["name"],
-                    "down_rate": p["down_rate"],
-                    "up_rate": p["up_rate"],
-                    "rtt_delay_ms": p["rtt_delay_ms"],
-                    "rtt_jitter_ms": p["rtt_jitter_ms"],
-                    "down_loss_pct": p["down_loss_pct"],
-                    "up_loss_pct": p["up_loss_pct"],
-                    "reorder_pct": p["reorder_pct"],
-                    "duplicate_pct": p["duplicate_pct"],
-                    "wan_if": "ens33",
-                    "lan_if": "ens37",
-                    "gateway_ip": "192.168.100.1",
-                    "updated_at": self._now_str(),
-                }
+                self._mock_state = new_state
                 return True, f"[模拟] 已切换至 {p['name']}"
-            return self._run_menu_script(["--preset", str(preset_id)])
+            ok, msg = self._run_menu_script(["--preset", str(preset_id)])
+            if ok:
+                self._persist_state(new_state)
+            return ok, msg
 
     @staticmethod
     def _validate_num(val: Any, name: str, min_v: float, max_v: float) -> Tuple[bool, float, str]:
@@ -545,23 +668,25 @@ class WeakNetController:
             return False, "开启乱序 (reorder) 时，目标总 RTT 延迟必须大于 0 ms"
 
         with self._lock:
+            ifaces = self.read_interfaces()
+            new_state = {
+                "mode": "custom",
+                "label": "自定义弱网",
+                "down_rate": down_rate,
+                "up_rate": up_rate,
+                "rtt_delay_ms": parsed["rtt_delay_ms"],
+                "rtt_jitter_ms": parsed["rtt_jitter_ms"],
+                "down_loss_pct": parsed["down_loss_pct"],
+                "up_loss_pct": parsed["up_loss_pct"],
+                "reorder_pct": parsed["reorder_pct"],
+                "duplicate_pct": parsed["duplicate_pct"],
+                "wan_if": ifaces.get("wan_if", ""),
+                "lan_if": ifaces.get("lan_if", ""),
+                "gateway_ip": ifaces.get("gateway_ip", "192.168.100.1"),
+                "updated_at": self._now_str(),
+            }
             if self.mock:
-                self._mock_state = {
-                    "mode": "custom",
-                    "label": "自定义弱网",
-                    "down_rate": down_rate,
-                    "up_rate": up_rate,
-                    "rtt_delay_ms": parsed["rtt_delay_ms"],
-                    "rtt_jitter_ms": parsed["rtt_jitter_ms"],
-                    "down_loss_pct": parsed["down_loss_pct"],
-                    "up_loss_pct": parsed["up_loss_pct"],
-                    "reorder_pct": parsed["reorder_pct"],
-                    "duplicate_pct": parsed["duplicate_pct"],
-                    "wan_if": "ens33",
-                    "lan_if": "ens37",
-                    "gateway_ip": "192.168.100.1",
-                    "updated_at": self._now_str(),
-                }
+                self._mock_state = new_state
                 return True, "[模拟] 已应用自定义弱网参数"
 
             args = [
@@ -575,14 +700,26 @@ class WeakNetController:
                 self._fmt_num(parsed["reorder_pct"]),
                 self._fmt_num(parsed["duplicate_pct"]),
             ]
-            return self._run_menu_script(args)
+            ok, msg = self._run_menu_script(args)
+            if ok:
+                self._persist_state(new_state)
+            return ok, msg
 
     def reset_network(self) -> Tuple[bool, str]:
         with self._lock:
+            ifaces = self.read_interfaces()
+            normal_state = self._default_normal_state(
+                ifaces.get("wan_if", ""),
+                ifaces.get("lan_if", ""),
+                ifaces.get("gateway_ip", "192.168.100.1"),
+            )
             if self.mock:
-                self._mock_state = self._default_normal_state("ens33", "ens37", "192.168.100.1")
+                self._mock_state = normal_state
                 return True, "[模拟] 已清空所有弱网限制，网络恢复正常"
-            return self._run_menu_script(["--reset"])
+            ok, msg = self._run_menu_script(["--reset"])
+            if ok:
+                self._persist_state(normal_state)
+            return ok, msg
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
