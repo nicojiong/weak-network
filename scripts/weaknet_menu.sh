@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 局域网弱网场景控制台脚本 (v4) - 基于 tc + htb + netem
+# 局域网弱网场景控制台脚本 (v5) - 基于 tc + htb + netem
 # 特性：
 #   1. 自动读取 /run/weaknet_env 或自动探测 WAN_IF / LAN_IF
 #   2. 使用 HTB + Netem 替代固定 burst 的 TBF，避免高带宽下限速不准
 #   3. 严格按“总往返 RTT 折半分配到上下行”建模，避免双向叠加导致延迟翻倍
-#   4. 同时支持交互式菜单与非交互 CLI 参数（便于自动化脚本与 Web 控制台调用）
+#   4. LAN_IF 自动为网关本机 IP (默认 192.168.100.1) 开辟 HTB 直通管理通道，
+#      即使在 100% 丢包或 2G 极差弱网下，Web 控制台与 DHCP 依然毫秒级可达
+#   5. 同时支持交互式菜单与非交互 CLI 参数（便于自动化脚本与 Web 控制台调用）
 #
 # CLI 用法示例：
 #   ./weaknet_menu.sh                        # 启动交互菜单
@@ -18,8 +20,10 @@
 set -uo pipefail
 
 ENV_STATE_FILE="/run/weaknet_env"
+STATE_JSON_FILE="/run/weaknet_state.json"
 WAN_IF="${WAN_IF:-}"
 LAN_IF="${LAN_IF:-}"
+GATEWAY_IP="${GATEWAY_IP:-192.168.100.1}"
 
 # 优先读取 setup_gateway.sh 留存的网卡状态
 if [[ -f "$ENV_STATE_FILE" ]]; then
@@ -69,6 +73,49 @@ run_tc() {
     fi
 }
 
+# 写入当前弱网状态 JSON（供 Web 控制台与命令行保持状态同步）
+write_state_json() {
+    local mode="$1"
+    local label="$2"
+    local down_rate="$3"
+    local up_rate="$4"
+    local rtt_delay="$5"
+    local rtt_jitter="$6"
+    local down_loss="$7"
+    local up_loss="$8"
+    local reorder="${9:-0}"
+    local duplicate="${10:-0}"
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    local payload
+    payload="$(cat <<EOF
+{
+  "mode": "${mode}",
+  "label": "${label}",
+  "down_rate": "${down_rate}",
+  "up_rate": "${up_rate}",
+  "rtt_delay_ms": ${rtt_delay:-0},
+  "rtt_jitter_ms": ${rtt_jitter:-0},
+  "down_loss_pct": ${down_loss:-0},
+  "up_loss_pct": ${up_loss:-0},
+  "reorder_pct": ${reorder:-0},
+  "duplicate_pct": ${duplicate:-0},
+  "wan_if": "${WAN_IF}",
+  "lan_if": "${LAN_IF}",
+  "gateway_ip": "${GATEWAY_IP}",
+  "updated_at": "${ts}"
+}
+EOF
+)"
+    if [[ "${EUID}" -eq 0 ]]; then
+        printf '%s\n' "$payload" > "$STATE_JSON_FILE" 2>/dev/null || true
+        chmod 644 "$STATE_JSON_FILE" 2>/dev/null || true
+    else
+        printf '%s\n' "$payload" | sudo tee "$STATE_JSON_FILE" >/dev/null 2>&1 || true
+        sudo chmod 644 "$STATE_JSON_FILE" 2>/dev/null || true
+    fi
+}
+
 # 清空所有弱网规则
 clear_rules() {
     run_tc qdisc del dev "$LAN_IF" root 2>/dev/null || true
@@ -96,7 +143,7 @@ half_ms() {
 
 # 给单张网卡挂载 HTB 限速 + Netem 延迟/丢包/乱序/重复
 # 参数：$1=dev  $2=rate(可为0/none表示不限速)  $3=delay_ms(单向)  $4=jitter_ms(单向)
-#       $5=loss_pct(单向%)  $6=reorder_pct(可选)  $7=duplicate_pct(可选)
+#       $5=loss_pct(单向%)  $6=reorder_pct(可选)  $7=duplicate_pct(可选)  $8=exempt_src_ip(可选，管理通道豁免IP)
 apply_interface_rule() {
     local dev="$1"
     local rate="$2"
@@ -105,6 +152,7 @@ apply_interface_rule() {
     local loss_val="$5"
     local reorder_val="${6:-0}"
     local dup_val="${7:-0}"
+    local exempt_ip="${8:-}"
 
     local delay_num="${delay_val%ms}"
     local jitter_num="${jitter_val%ms}"
@@ -145,16 +193,43 @@ apply_interface_rule() {
         use_rate=0
     fi
 
+    local has_netem=0
+    if [[ "${#netem_args[@]}" -gt 2 ]]; then
+        has_netem=1
+    fi
+
+    # 若既不限速也无任何 netem 规则，直接返回
+    if [[ "$use_rate" -eq 0 && "$has_netem" -eq 0 ]]; then
+        return 0
+    fi
+
+    # 当指定了管理通道豁免 IP (LAN_IF) 时，始终用 HTB 顶层分类器分离 1:20 (管理直通) 与 1:10 (业务弱网)
+    if [[ -n "$exempt_ip" ]]; then
+        local effective_rate="1000mbit"
+        if [[ "$use_rate" -eq 1 ]]; then
+            effective_rate="$rate"
+        fi
+        run_tc qdisc add dev "$dev" root handle 1: htb default 10
+        run_tc class add dev "$dev" parent 1: classid 1:20 htb rate 1000mbit ceil 1000mbit
+        run_tc class add dev "$dev" parent 1: classid 1:10 htb rate "$effective_rate" ceil "$effective_rate"
+        if [[ "$has_netem" -eq 1 ]]; then
+            run_tc qdisc add dev "$dev" parent 1:10 handle 10: netem "${netem_args[@]}"
+        fi
+        # 放行网关本机 IP 发往终端的响应（Web 控制台、DHCP、SSH 等不受弱网/100%丢包影响）
+        if ! run_tc filter add dev "$dev" protocol ip parent 1:0 prio 1 u32 match ip src "${exempt_ip}/32" flowid 1:20 2>/dev/null; then
+            echo "[警告] 内核未启用 cls_u32 过滤器，管理通道直通豁免未生效（弱网主规则仍正常生效）。" >&2
+        fi
+        return 0
+    fi
+
     if [[ "$use_rate" -eq 1 ]]; then
         run_tc qdisc add dev "$dev" root handle 1: htb default 10
         run_tc class add dev "$dev" parent 1: classid 1:10 htb rate "$rate" ceil "$rate"
-        if [[ "${#netem_args[@]}" -gt 2 ]]; then
+        if [[ "$has_netem" -eq 1 ]]; then
             run_tc qdisc add dev "$dev" parent 1:10 handle 10: netem "${netem_args[@]}"
         fi
     else
-        if [[ "${#netem_args[@]}" -gt 2 ]]; then
-            run_tc qdisc add dev "$dev" root handle 10: netem "${netem_args[@]}"
-        fi
+        run_tc qdisc add dev "$dev" root handle 10: netem "${netem_args[@]}"
     fi
 }
 
@@ -176,14 +251,14 @@ apply_weaknet_rtt() {
 
     clear_rules
 
-    if ! apply_interface_rule "$LAN_IF" "$down_rate" "$ow_delay" "$ow_jitter" "$down_loss" "$reorder" "$duplicate"; then
+    if ! apply_interface_rule "$LAN_IF" "$down_rate" "$ow_delay" "$ow_jitter" "$down_loss" "$reorder" "$duplicate" "$GATEWAY_IP"; then
         echo "[错误] 下行网卡 (${LAN_IF}) 规则加载失败！若提示缺少 netem/htb 模块，请执行："
         echo "       sudo apt install -y linux-modules-extra-\$(uname -r)"
         clear_rules
         return 1
     fi
 
-    if ! apply_interface_rule "$WAN_IF" "$up_rate" "$ow_delay" "$ow_jitter" "$up_loss" "$reorder" "$duplicate"; then
+    if ! apply_interface_rule "$WAN_IF" "$up_rate" "$ow_delay" "$ow_jitter" "$up_loss" "$reorder" "$duplicate" ""; then
         echo "[错误] 上行网卡 (${WAN_IF}) 规则加载失败！"
         clear_rules
         return 1
@@ -214,38 +289,45 @@ apply_preset() {
     case "$preset" in
         1)
             # 2G 极差网络：总 RTT 800ms±100ms（单向 400ms±50ms），单向丢包 5%（往返约 9.8%）
-            apply_weaknet_rtt "100kbit" "50kbit" "800" "100" "5" "5"
+            apply_weaknet_rtt "100kbit" "50kbit" "800" "100" "5" "5" || return 1
+            write_state_json "preset_1" "2G 极差网络" "100kbit" "50kbit" "800" "100" "5" "5" "0" "0"
             echo ">>> [已开启] 1 - 2G 极差网络 (下行 100kbit / 上行 50kbit / RTT 800ms±100ms / 单向丢包 5% ≈ 往返 9.8%)"
             ;;
         2)
             # 3G 弱网环境：总 RTT 300ms±50ms（单向 150ms±25ms），单向丢包 2.5%（往返约 4.9%）
-            apply_weaknet_rtt "500kbit" "200kbit" "300" "50" "2.5" "2.5"
+            apply_weaknet_rtt "500kbit" "200kbit" "300" "50" "2.5" "2.5" || return 1
+            write_state_json "preset_2" "3G 弱网环境" "500kbit" "200kbit" "300" "50" "2.5" "2.5" "0" "0"
             echo ">>> [已开启] 2 - 3G 弱网环境 (下行 500kbit / 上行 200kbit / RTT 300ms±50ms / 单向丢包 2.5% ≈ 往返 4.9%)"
             ;;
         3)
             # 4G 信号不佳：总 RTT 150ms±30ms（单向 75ms±15ms），单向丢包 1%（往返约 2.0%）
-            apply_weaknet_rtt "2mbit" "1mbit" "150" "30" "1" "1"
+            apply_weaknet_rtt "2mbit" "1mbit" "150" "30" "1" "1" || return 1
+            write_state_json "preset_3" "4G 信号不佳" "2mbit" "1mbit" "150" "30" "1" "1" "0" "0"
             echo ">>> [已开启] 3 - 4G 信号不佳 (下行 2mbit / 上行 1mbit / RTT 150ms±30ms / 单向丢包 1% ≈ 往返 2.0%)"
             ;;
         4)
             # 电梯/地铁抖动：总 RTT 500ms±200ms（单向 250ms±100ms），单向丢包 10%（往返约 19%）
-            apply_weaknet_rtt "1mbit" "500kbit" "500" "200" "10" "10"
+            apply_weaknet_rtt "1mbit" "500kbit" "500" "200" "10" "10" || return 1
+            write_state_json "preset_4" "电梯/地铁抖动" "1mbit" "500kbit" "500" "200" "10" "10" "0" "0"
             echo ">>> [已开启] 4 - 电梯/地铁剧烈抖动 (下行 1mbit / 上行 500kbit / RTT 500ms±200ms / 单向丢包 10% ≈ 往返 19%)"
             ;;
         5)
             # 纯高丢包测试：不限速，总 RTT 50ms，单向丢包 15%（往返约 27.8%）
-            apply_weaknet_rtt "none" "none" "50" "0" "15" "15"
+            apply_weaknet_rtt "none" "none" "50" "0" "15" "15" || return 1
+            write_state_json "preset_5" "纯高丢包测试" "none" "none" "50" "0" "15" "15" "0" "0"
             echo ">>> [已开启] 5 - 纯高丢包模式 (不限速 / RTT 50ms / 单向丢包 15% ≈ 往返 27.8%)"
             ;;
         6)
             # 乱序与重复包（音视频/弱网协议专项）
-            apply_weaknet_rtt "2mbit" "1mbit" "200" "40" "2" "2" "25" "5"
+            apply_weaknet_rtt "2mbit" "1mbit" "200" "40" "2" "2" "25" "5" || return 1
+            write_state_json "preset_6" "乱序与重复包" "2mbit" "1mbit" "200" "40" "2" "2" "25" "5"
             echo ">>> [已开启] 6 - 乱序与重复包模式 (2mbit/1mbit / RTT 200ms±40ms / 乱序 25% / 重复 5% / 单向丢包 2%)"
             ;;
         7)
             # 有 Wi-Fi 信号但完全断网（100% 丢包，假死网络模拟）
-            apply_weaknet_rtt "none" "none" "0" "0" "100" "100"
-            echo ">>> [已开启] 7 - 有信号无网模式 (100% 丢包，Wi-Fi 不断开，模拟弱网假死)"
+            apply_weaknet_rtt "none" "none" "0" "0" "100" "100" || return 1
+            write_state_json "preset_7" "有信号无网假死" "none" "none" "0" "0" "100" "100" "0" "0"
+            echo ">>> [已开启] 7 - 有信号无网模式 (100% 丢包，Wi-Fi 不断开，管理通道保持畅通)"
             ;;
         *)
             echo "[错误] 未知预设编号: ${preset}（有效范围 1-7）"
@@ -287,13 +369,14 @@ interactive_custom() {
         return 1
     fi
 
-    apply_weaknet_rtt "$c_down" "$c_up" "$c_rtt" "$c_jitter" "$c_dloss" "$c_uloss"
+    apply_weaknet_rtt "$c_down" "$c_up" "$c_rtt" "$c_jitter" "$c_dloss" "$c_uloss" || return 1
+    write_state_json "custom" "自定义弱网" "$c_down" "$c_up" "$c_rtt" "$c_jitter" "$c_dloss" "$c_uloss" "0" "0"
     echo ">>> [已开启] 自定义模式 (下行=${c_down}, 上行=${c_up}, RTT=${c_rtt}ms±${c_jitter}ms, 丢包 下行${c_dloss}%/上行${c_uloss}%)"
 }
 
 # ================= 主流程 =================
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    sed -n '2,16p' "$0"
+    sed -n '2,18p' "$0"
     exit 0
 fi
 
@@ -309,6 +392,7 @@ if [[ $# -gt 0 ]]; then
             ;;
         --reset|-r)
             clear_rules
+            write_state_json "normal" "正常网络" "none" "none" "0" "0" "0" "0" "0" "0"
             echo ">>> [已恢复] 所有弱网限制已清空，网络恢复正常！"
             ;;
         --status|-s)
@@ -319,7 +403,8 @@ if [[ $# -gt 0 ]]; then
                 echo "用法: $0 --custom <下行带宽> <上行带宽> <总RTT_ms> <总抖动_ms> <下行丢包%> <上行丢包%> [乱序%] [重复%]"
                 exit 1
             fi
-            apply_weaknet_rtt "$2" "$3" "$4" "$5" "$6" "$7" "${8:-0}" "${9:-0}"
+            apply_weaknet_rtt "$2" "$3" "$4" "$5" "$6" "$7" "${8:-0}" "${9:-0}" || exit 1
+            write_state_json "custom" "自定义弱网" "$2" "$3" "$4" "$5" "$6" "$7" "${8:-0}" "${9:-0}"
             echo ">>> [已开启] 自定义弱网模式"
             ;;
         *)
@@ -334,7 +419,7 @@ fi
 while true; do
     echo ""
     echo "================================================================"
-    echo "         局域网弱网环境控制台 v4 (HTB + Netem / RTT精准模式)      "
+    echo "         局域网弱网环境控制台 v5 (HTB + Netem / RTT精准模式)      "
     echo "         外网口(上行): ${WAN_IF}  |  内网口(下行): ${LAN_IF}      "
     echo "================================================================"
     echo "  [1] 2G 极差网络     下行 100kbit / 上行 50kbit  / RTT 800ms±100ms / 单向丢包 5%  (往返约 9.8%)"
@@ -357,6 +442,7 @@ while true; do
         9) show_status ;;
         0)
             clear_rules
+            write_state_json "normal" "正常网络" "none" "none" "0" "0" "0" "0" "0" "0"
             echo ">>> [已恢复] 所有弱网限制已清空，网络恢复正常！"
             ;;
         q|Q)
